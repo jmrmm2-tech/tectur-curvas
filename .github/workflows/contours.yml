@@ -278,7 +278,7 @@ jobs:
           cat > work/tag-mapping-contour.xml <<'XMLEOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <tag-mapping xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                       profile-name="tectur-contour-1.0"
+                       profile-name="tectur-contour-1.0" default-zoom-appear="16"
                        xmlns="http://mapsforge.org/tag-mapping"
                        xsi:schemaLocation="http://mapsforge.org/tag-mapping ../resources/tag-mapping.xsd">
               <pois>
@@ -321,7 +321,7 @@ jobs:
           osmosis --read-pbf file=work/contours_processed.pbf --sort \
             --mapfile-writer file="output/${REGION}_contour.map" type=hd bbox="$S,$W,$N,$E" \
             tag-conf-file=work/tag-mapping-contour.xml tag-values=true \
-            zoom-interval-conf="10,0,15,14,10,21" threads=4
+            zoom-interval-conf="10,0,13,15,14,21" threads=4
           cd output && zip -j -1 "${REGION}_contour.zip" "${REGION}_contour.map" && ls -l
 
       - name: Publicar Release
