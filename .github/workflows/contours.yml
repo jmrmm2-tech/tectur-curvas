@@ -1,1 +1,332 @@
-__FILE__
+name: Curvas de nivel (Espanha / Canarias)
+
+# Gera <regiao>_contour.map (curvas de nivel Copernicus DEM GLO-30, passo 20 m) igual ao de Portugal
+# e publica-o como Release. A VPS da Tectur descarrega o ZIP da Release e publica-o no tectur.pt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'Regiao'
+        required: true
+        default: 'canarias'
+        type: choice
+        options: [canarias, spain]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      REGION: ${{ github.event.inputs.region }}
+    steps:
+      - name: Libertar disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/local/share/powershell || true
+          df -h / && free -h && nproc
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends osmosis osmium-tool gdal-bin python3-pip zip
+          pip3 install --break-system-packages --upgrade osmium "pyhgtmap==4.1"
+          mkdir -p ~/.openstreetmap/osmosis/plugins
+          wget -q "https://repo1.maven.org/maven2/org/mapsforge/mapsforge-map-writer/0.21.0/mapsforge-map-writer-0.21.0-jar-with-dependencies.jar" \
+               -O ~/.openstreetmap/osmosis/plugins/mapsforge-map-writer.jar
+
+      - name: Scripts
+        run: |
+          mkdir -p work hgt output
+          cat > work/fetch_copernicus.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Descarrega Copernicus DEM GLO-30 (~30 m) e converte para SRTMHGT (pyhgtmap).
+          Uso: python3 fetch_copernicus.py <S,W,N,E> <output_dir>
+          """
+          import sys
+          import os
+          import math
+          import subprocess
+          import urllib.request
+          import concurrent.futures
+
+          BASE = "https://copernicus-dem-30m.s3.eu-central-1.amazonaws.com"
+
+
+          def tile_key(lat, lon):
+              n_or_s = "N" if lat >= 0 else "S"
+              e_or_w = "E" if lon >= 0 else "W"
+              return f"{n_or_s}{abs(lat):02d}_00_{e_or_w}{abs(lon):03d}_00"
+
+
+          def download_tile(lat, lon, tmp_dir):
+              key = tile_key(lat, lon)
+              fname = f"Copernicus_DSM_COG_10_{key}_DEM"
+              url = f"{BASE}/{fname}/{fname}.tif"
+              tif_path = os.path.join(tmp_dir, f"{key}.tif")
+              if os.path.exists(tif_path) and os.path.getsize(tif_path) > 1024:
+                  return tif_path
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "tectur-maps/1.0"})
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      if r.status != 200:
+                          return None
+                      with open(tif_path, "wb") as f:
+                          while True:
+                              chunk = r.read(1 << 20)
+                              if not chunk:
+                                  break
+                              f.write(chunk)
+                  return tif_path
+              except (urllib.error.HTTPError, urllib.error.URLError):
+                  return None
+
+
+          def tif_to_hgt(tif_path, hgt_path, lat, lon):
+              if os.path.exists(hgt_path) and os.path.getsize(hgt_path) > 1024:
+                  return True
+              tmp_tif = hgt_path + ".tmp.tif"
+              r = subprocess.run(
+                  ["gdalwarp", "-q", "-r", "bilinear",
+                   "-ts", "3601", "3601",
+                   "-te", str(lon), str(lat), str(lon + 1), str(lat + 1),
+                   tif_path, tmp_tif],
+                  capture_output=True, text=True,
+              )
+              if r.returncode != 0:
+                  print(f"  ! gdalwarp falhou: {r.stderr}", file=sys.stderr)
+                  return False
+              r = subprocess.run(
+                  ["gdal_translate", "-q", "-of", "SRTMHGT", tmp_tif, hgt_path],
+                  capture_output=True, text=True,
+              )
+              os.remove(tmp_tif)
+              if r.returncode != 0:
+                  print(f"  ! gdal_translate falhou: {r.stderr}", file=sys.stderr)
+                  return False
+              return True
+
+
+          def process_one(lat, lon, tmp_dir, hgt_dir):
+              key = tile_key(lat, lon)
+              hgt_path = os.path.join(hgt_dir, f"{key.split('_')[0]}{key.split('_')[2]}.hgt")
+              if os.path.exists(hgt_path) and os.path.getsize(hgt_path) > 1024:
+                  return (lat, lon, "cached")
+              tif_path = download_tile(lat, lon, tmp_dir)
+              if tif_path is None:
+                  return (lat, lon, "no-data")
+              ok = tif_to_hgt(tif_path, hgt_path, lat, lon)
+              os.remove(tif_path)
+              return (lat, lon, "ok" if ok else "convert-failed")
+
+
+          def main():
+              S, W, N, E = (float(x) for x in sys.argv[1].split(","))
+              out = sys.argv[2]
+              tmp_dir = os.path.join(out, f"_tmp_tif_{os.getpid()}")
+              os.makedirs(out, exist_ok=True)
+              os.makedirs(tmp_dir, exist_ok=True)
+              tiles = []
+              lat = math.floor(S)
+              while lat < math.ceil(N):
+                  lon = math.floor(W)
+                  while lon < math.ceil(E):
+                      tiles.append((lat, lon))
+                      lon += 1
+                  lat += 1
+              print(f"[copernicus] {len(tiles)} tiles")
+              ok = no_data = failed = 0
+              with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                  futures = [pool.submit(process_one, lat, lon, tmp_dir, out) for lat, lon in tiles]
+                  for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+                      _, _, status = fut.result()
+                      if status in ("ok", "cached"):
+                          ok += 1
+                      elif status == "no-data":
+                          no_data += 1
+                      else:
+                          failed += 1
+                      if i % 20 == 0 or i == len(tiles):
+                          print(f"  [{i}/{len(tiles)}] ok={ok} sem-dados={no_data} falhas={failed}")
+              for f in os.listdir(tmp_dir):
+                  os.remove(os.path.join(tmp_dir, f))
+              os.rmdir(tmp_dir)
+              if failed:
+                  sys.exit(f"{failed} tiles falharam")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          cat > work/postprocess.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Curvas: name=ele so em algumas (grade espacial), picos com nome+altitude."""
+          import sys, math, re, osmium
+          from collections import defaultdict
+
+
+          def parse_ele(raw):
+              if not raw:
+                  return None
+              m = re.search(r"-?\d+(?:\.\d+)?", str(raw))
+              if not m:
+                  return None
+              try:
+                  return int(float(m.group(0)))
+              except ValueError:
+                  return None
+
+
+          def dist_m(la1, lo1, la2, lo2):
+              R = 6371000
+              dlat = math.radians(la2 - la1)
+              dlon = math.radians(lo2 - lo1) * math.cos(math.radians((la1 + la2) / 2))
+              return math.sqrt(dlat * dlat + dlon * dlon) * R
+
+
+          def category(e):
+              if e % 100 == 0:
+                  return "major"
+              if e % 50 == 0:
+                  return "medium"
+              return "minor"
+
+
+          MIN_DIST_DEG = {"major": 3500 / 111000, "medium": 2500 / 111000, "minor": 1500 / 111000}
+
+
+          def main(inp, outp):
+              ways_by_ele = defaultdict(list)
+
+              class A(osmium.SimpleHandler):
+                  def way(self, w):
+                      t = dict(w.tags)
+                      if t.get("contour") == "elevation" and "ele" in t and len(w.nodes) > 2:
+                          e = parse_ele(t["ele"])
+                          if e is None:
+                              return
+                          mid = w.nodes[len(w.nodes) // 2]
+                          ways_by_ele[e].append((w.id, mid.lat, mid.lon, len(w.nodes)))
+
+              A().apply_file(inp, locations=True)
+              print(f"[postprocess] {sum(len(v) for v in ways_by_ele.values())} curvas")
+              keep = set()
+              for e, ways in ways_by_ele.items():
+                  md_deg = MIN_DIST_DEG[category(e)]
+                  ways.sort(key=lambda x: -x[3])
+                  grid = defaultdict(list)
+                  for wid, la, lo, n in ways:
+                      cell_la = int(la / md_deg)
+                      cell_lo = int(lo / md_deg)
+                      ok = True
+                      for dla in (-1, 0, 1):
+                          for dlo in (-1, 0, 1):
+                              for (pla, plo) in grid.get((cell_la + dla, cell_lo + dlo), ()):
+                                  if dist_m(la, lo, pla, plo) < md_deg * 111000:
+                                      ok = False
+                                      break
+                              if not ok:
+                                  break
+                          if not ok:
+                              break
+                      if ok:
+                          grid[(cell_la, cell_lo)].append((la, lo))
+                          keep.add(wid)
+
+              class R(osmium.SimpleHandler):
+                  def __init__(self, w):
+                      super().__init__()
+                      self.w = w
+
+                  def node(self, n):
+                      t = dict(n.tags)
+                      if t.get("natural") == "peak" and "ele" in t:
+                          e = parse_ele(t["ele"])
+                          if e is not None:
+                              nm = t.get("name", "")
+                              t["name"] = f"{nm} \u25B2{e}m" if nm else f"\u25B2{e}m"
+                      self.w.add_node(n.replace(tags=list(t.items())))
+
+                  def way(self, w):
+                      t = dict(w.tags)
+                      if t.get("contour") == "elevation" and "ele" in t:
+                          e = parse_ele(t["ele"])
+                          if e is not None and w.id in keep:
+                              t["name"] = str(e)
+                          else:
+                              t.pop("name", None)
+                      self.w.add_way(w.replace(tags=list(t.items())))
+
+                  def relation(self, r):
+                      self.w.add_relation(r)
+
+              writer = osmium.SimpleWriter(outp)
+              R(writer).apply_file(inp, locations=True)
+              writer.close()
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1], sys.argv[2])
+          PYEOF
+          cat > work/tag-mapping-contour.xml <<'XMLEOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <tag-mapping xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                       profile-name="tectur-contour-1.0"
+                       xmlns="http://mapsforge.org/tag-mapping"
+                       xsi:schemaLocation="http://mapsforge.org/tag-mapping ../resources/tag-mapping.xsd">
+              <pois>
+                  <osm-tag key="natural" value="peak" zoom-appear="11"/>
+                  <osm-tag key="ele" value="%f" zoom-appear="11"/>
+              </pois>
+              <ways>
+                  <osm-tag key="contour" value="elevation" zoom-appear="11"/>
+                  <osm-tag key="contour_ext" value="elevation_minor" zoom-appear="15"/>
+                  <osm-tag key="contour_ext" value="elevation_medium" zoom-appear="13"/>
+                  <osm-tag key="contour_ext" value="elevation_major" zoom-appear="10"/>
+                  <osm-tag key="ele" value="%f" zoom-appear="11"/>
+              </ways>
+          </tag-mapping>
+          XMLEOF
+
+      - name: Gerar curvas
+        run: |
+          case "$REGION" in
+            spain)    N=43.8; S=35.9; W=-9.4;  E=4.4 ;;
+            canarias) N=29.5; S=27.6; W=-18.2; E=-13.3 ;;
+          esac
+          echo "BBOX=$S,$W,$N,$E" >> $GITHUB_ENV
+          python3 work/fetch_copernicus.py "$S,$W,$N,$E" hgt
+          echo "HGT: $(ls hgt/*.hgt | wc -l)"
+          cd work
+          pyhgtmap --pbf --start-node-id=10000000000 --start-way-id=20000000000 \
+              --step=20 --line-cat=200,50 -j 4 -o contours ../hgt/*.hgt
+          ls contours*.osm.pbf | xargs osmium cat -o contours.pbf --overwrite
+          rm -f contours_*.osm.pbf contours*lon*.osm.pbf
+          ls -lh contours.pbf
+          python3 postprocess.py contours.pbf contours_processed.pbf
+          rm -f contours.pbf
+
+      - name: Escrever mapa Mapsforge
+        env:
+          JAVACMD_OPTIONS: "-Xmx12g"
+        run: |
+          IFS=',' read -r S W N E <<< "$BBOX"
+          osmosis --read-pbf file=work/contours_processed.pbf --sort \
+            --mapfile-writer file="output/${REGION}_contour.map" type=hd bbox="$S,$W,$N,$E" \
+            tag-conf-file=work/tag-mapping-contour.xml tag-values=true \
+            zoom-interval-conf="10,0,15,14,10,21" threads=4
+          cd output && zip -j -1 "${REGION}_contour.zip" "${REGION}_contour.map" && ls -l
+
+      - name: Publicar Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.region }}-contour-v${{ github.run_number }}
+          name: Curvas ${{ github.event.inputs.region }} (run ${{ github.run_number }})
+          files: output/*_contour.zip
